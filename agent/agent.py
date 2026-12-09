@@ -17,15 +17,18 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
+import requests
 import zulip
 
 # ---------------------------------------------------------------- 設定
@@ -39,6 +42,11 @@ PROGRESS_INTERVAL_SEC = float(os.environ.get("AGENT_PROGRESS_INTERVAL_SEC", "5")
 REQUIRE_MOUNT = os.environ.get("AGENT_REQUIRE_MOUNT", "/mnt/ssd")
 RUN_CLAUDE = str(Path(__file__).resolve().parent / "run_claude.sh")
 ZULIP_MAX_LEN = 9500  # Zulip の上限 10000 文字に余裕を持たせる
+# 添付のやり取り用の一時フォルダ（依頼ごとに <message_id>/in と out を作る）
+FILES_DIR = os.environ.get("AGENT_FILES_DIR", "/tmp/zulip-agent")
+FILES_KEEP_DAYS = float(os.environ.get("AGENT_FILES_KEEP_DAYS", "3"))
+MAX_OUT_FILES = 10
+MAX_OUT_BYTES = 25 * 1024 * 1024  # Zulip の既定のアップロード上限
 
 log = logging.getLogger("agent")
 
@@ -119,11 +127,74 @@ class Zulip:
             return False
         return True
 
+    def site(self) -> str:
+        return self.client.base_url.rstrip("/").removesuffix("/api")
+
+    def download_upload(self, path: str, dest_dir: Path) -> Path:
+        """/user_uploads/<realm>/<...>/<name> を Bot の認証で取得して保存する。"""
+        rel = path.removeprefix("/user_uploads/")
+        auth = (self.client.email, self.client.api_key)
+        r = requests.get(f"{self.client.base_url}v1/user_uploads/{rel}", auth=auth, timeout=30)
+        r.raise_for_status()
+        temp_url = r.json()["url"]  # 一時的なダウンロード URL
+        r = requests.get(self.site() + temp_url, timeout=120)
+        r.raise_for_status()
+        name = safe_filename(urllib.parse.unquote(rel.rsplit("/", 1)[-1]))
+        dest = unique_path(dest_dir / name)
+        dest.write_bytes(r.content)
+        return dest
+
+    def upload(self, path: Path) -> str | None:
+        with open(path, "rb") as f:
+            r = self.client.upload_file(f)
+        if r.get("result") != "success":
+            log.error("upload failed for %s: %s", path, r)
+            return None
+        return r.get("url") or r.get("uri")
+
     def react(self, message_id: int, emoji: str) -> None:
         self.client.add_reaction({"message_id": message_id, "emoji_name": emoji})
 
     def unreact(self, message_id: int, emoji: str) -> None:
         self.client.remove_reaction({"message_id": message_id, "emoji_name": emoji})
+
+
+def safe_filename(name: str) -> str:
+    name = re.sub(r"[^\w.\-]+", "_", name).strip("._") or "file"
+    return name[:120]
+
+
+def unique_path(p: Path) -> Path:
+    i = 1
+    out = p
+    while out.exists():
+        out = p.with_name(f"{p.stem}_{i}{p.suffix}")
+        i += 1
+    return out
+
+
+def job_dirs(message_id: int) -> tuple[Path, Path]:
+    base = Path(FILES_DIR) / str(message_id)
+    inbox, outbox = base / "in", base / "out"
+    for d in (Path(FILES_DIR), base, inbox, outbox):
+        d.mkdir(mode=0o700, exist_ok=True)
+    return inbox, outbox
+
+
+def cleanup_files(max_age_days: float) -> None:
+    root = Path(FILES_DIR)
+    if not root.is_dir():
+        return
+    limit = time.time() - max_age_days * 86400
+    for d in root.iterdir():
+        try:
+            if d.is_dir() and d.stat().st_mtime < limit:
+                shutil.rmtree(d)
+        except OSError:
+            log.exception("cleanup failed: %s", d)
+
+
+UPLOAD_LINK_RE = re.compile(r"\[([^\]]*)\]\((/user_uploads/[^)\s]+)\)|(?<![\w(])(/user_uploads/\S+)")
 
 
 def split_message(text: str, limit: int = ZULIP_MAX_LEN) -> list[str]:
@@ -297,6 +368,14 @@ class Worker:
             path = os.path.realpath(path)
             self.set_session(conv_key, None, path)
             return f"📁 作業ディレクトリを `{path}` にしました。次の発言から新しい会話になります"
+        if body == "/restart":
+            # 返信・記録を済ませてから終了し、systemd（Restart=always）に起動し直してもらう
+            self.z.send(reply_to, "🔄 エージェントを再起動します（10秒ほどで戻ります）")
+            self.db.execute("UPDATE jobs SET status='done', finished_at=? WHERE message_id=?",
+                            (time.time(), job["message_id"]))
+            self._done_reaction(job["message_id"])
+            log.info("restart requested")
+            os._exit(0)
         if body == "/status":
             queued = self.db.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0]
             sid = sess["session_id"] if sess else None
@@ -338,13 +417,16 @@ class Worker:
             "UPDATE jobs SET status='running', started_at=?, progress_msg_id=?, session_id=? WHERE message_id=?",
             (time.time(), progress_id, session_id, mid))
 
-        result = self.run_claude(job["body"], cwd, mode, session_id, progress_id)
+        inbox, outbox = job_dirs(mid)
+        prompt = self.prepare_prompt(job["body"], inbox, outbox)
+
+        result = self.run_claude(prompt, cwd, mode, session_id, progress_id)
         if (mode == "resume" and result["result"] is None
                 and "No conversation found" in result["stderr"]):
             log.warning("session %s not found in %s; starting new", session_id, cwd)
             session_id = str(uuid.uuid4())
             self.set_session(conv_key, session_id, cwd)
-            result = self.run_claude(job["body"], cwd, "new", session_id, progress_id)
+            result = self.run_claude(prompt, cwd, "new", session_id, progress_id)
 
         final_sid = result["session_id"] or session_id
         self.set_session(conv_key, final_sid, cwd)
@@ -354,6 +436,7 @@ class Worker:
         else:
             detail = result["result"] or result["stderr"][-1500:] or f"exit={result['returncode']}"
             text, status, err = f"❌ 失敗しました\n```\n{detail}\n```", "failed", detail
+        text += self.attach_outbox(outbox)
         chunks = split_message(text)
         if progress_id:
             self.z.edit(progress_id, chunks[0])
@@ -366,6 +449,47 @@ class Worker:
             "UPDATE jobs SET status=?, error=?, session_id=?, finished_at=? WHERE message_id=?",
             (status, err, final_sid, time.time(), mid))
         self._done_reaction(mid, ok=(status == "done"))
+        cleanup_files(FILES_KEEP_DAYS)
+
+    # ---- 添付ファイル
+    def prepare_prompt(self, body: str, inbox: Path, outbox: Path) -> str:
+        """添付リンクをダウンロードしてローカルパスに置き換え、送信用フォルダを案内する。"""
+        def repl(m: re.Match) -> str:
+            label, path = (m.group(1), m.group(2)) if m.group(2) else ("", m.group(3))
+            try:
+                local = self.z.download_upload(path, inbox)
+            except Exception as e:  # noqa: BLE001
+                log.exception("download failed: %s", path)
+                return f"{m.group(0)}（添付の取得に失敗: {e!r}）"
+            log.info("downloaded %s -> %s", path, local)
+            return f"{label}（添付ファイル: {local}）" if label else f"（添付ファイル: {local}）"
+
+        text = UPLOAD_LINK_RE.sub(repl, body)
+        return (f"{text}\n\n---\n[エージェントより] 添付ファイルは上記のパスに保存済み（Read で開ける）。"
+                f"ユーザーに画像・PDF などのファイルを返す場合は {outbox}/ に保存すること"
+                "（返信に自動で添付される。本文でファイル名に触れればよく、パスを書く必要はない）。")
+
+    def attach_outbox(self, outbox: Path) -> str:
+        files = sorted(p for p in outbox.iterdir() if p.is_file())
+        if not files:
+            return ""
+        lines, skipped = [], []
+        for p in files[:MAX_OUT_FILES]:
+            if p.stat().st_size > MAX_OUT_BYTES:
+                skipped.append(f"{p.name}（25MB 超）")
+                continue
+            url = self.z.upload(p)
+            if url:
+                lines.append(f"[{p.name}]({url})")
+            else:
+                skipped.append(f"{p.name}（アップロード失敗）")
+        skipped += [f"{p.name}（{MAX_OUT_FILES}件超）" for p in files[MAX_OUT_FILES:]]
+        out = ""
+        if lines:
+            out += "\n\n📎 " + "\n📎 ".join(lines)
+        if skipped:
+            out += "\n\n⚠️ 添付できなかったファイル: " + "、".join(skipped)
+        return out
 
     def _done_reaction(self, mid: int, ok: bool = True) -> None:
         try:
