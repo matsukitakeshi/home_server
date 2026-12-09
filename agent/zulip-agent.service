@@ -1,0 +1,24 @@
+# ユーザーサービス: ~/.config/systemd/user/zulip-agent.service にリンクして使う
+[Unit]
+Description=Zulip -> Claude Code personal agent
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/matsu/home_server/agent
+EnvironmentFile=/home/matsu/home_server/agent/.env
+Environment=PATH=/home/matsu/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+# SSD が無いときは起動しない
+ExecStartPre=/usr/bin/mountpoint -q /mnt/ssd
+ExecStart=/home/matsu/home_server/agent/.venv/bin/python agent.py
+StandardOutput=append:/mnt/ssd/agent/logs/agent.log
+StandardError=append:/mnt/ssd/agent/logs/agent.log
+Restart=always
+RestartSec=10
+# claude の子プロセスも一緒に止める
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
